@@ -68,7 +68,7 @@ jobs:
           for tool in "$CC" "$CXX" "$AR" "$RANLIB"; do
             test -x "$tool" || { echo "Missing NDK tool: $tool" >&2; exit 1; }
           done
-          NDK_REV="$(sed -n 's/^Pkg\.Revision=//p' "$NDK/source.properties")"
+          NDK_REV="$(sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$NDK/source.properties" | head -n 1)"
           echo "NDK: $NDK"
           echo "NDK revision: $NDK_REV"
           {
@@ -84,7 +84,7 @@ jobs:
         working-directory: src
         env:
           CARGO_BUILD_JOBS: "4"
-          CARGO_TERM_COLOR: always
+          CARGO_TERM_COLOR: never
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.ndk.outputs.cc }}
           CC_aarch64_linux_android: ${{ steps.ndk.outputs.cc }}
           CXX_aarch64_linux_android: ${{ steps.ndk.outputs.cxx }}
@@ -166,8 +166,9 @@ jobs:
           {
             echo "# Monty Android build log (filtered summary)"
             echo "# Full cargo output is retained in the workflow run log."
-            grep -E '^(   Compiling|    Finished|error(\[|:)|warning:)' build.log | tail -n 300 || true
+            grep -E '^[[:space:]]*(Compiling|Finished)|^(error|warning:)' build.log | tail -n 300 || true
           } > dist/build-log.txt
+          tar -czf dist/monty-android-arm64.tar.gz -C dist monty
 
       - name: Copy validation reports into artifact
         run: |
