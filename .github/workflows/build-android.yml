@@ -16,7 +16,7 @@ env:
 
 jobs:
   build:
-    name: Build monty for aarch64-linux-android (API ${{ env.ANDROID_API }})
+    name: Build monty for aarch64-linux-android (API 24)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
@@ -90,8 +90,8 @@ jobs:
           CXX_aarch64_linux_android: ${{ steps.ndk.outputs.cxx }}
           AR_aarch64_linux_android: ${{ steps.ndk.outputs.ar }}
           RANLIB_aarch64_linux_android: ${{ steps.ndk.outputs.ranlib }}
-          CFLAGS_aarch64_linux_android: "-D__ANDROID_API__=${{ env.ANDROID_API }}"
-          CXXFLAGS_aarch64_linux_android: "-D__ANDROID_API__=${{ env.ANDROID_API }}"
+          CFLAGS_aarch64_linux_android: "-D__ANDROID_API__=24"
+          CXXFLAGS_aarch64_linux_android: "-D__ANDROID_API__=24"
         run: |
           set -euo pipefail
           cargo build --locked --release -p monty-runtime --bin monty --target aarch64-linux-android 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
