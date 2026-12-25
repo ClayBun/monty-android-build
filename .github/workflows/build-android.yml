@@ -1,0 +1,184 @@
+name: Build Monty Native Rust Android ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  MONTY_REPOSITORY: pydantic/monty
+  MONTY_COMMIT: 39a02a1feb657ce151dd52afa4f00441f44164ac
+  TARGET: aarch64-linux-android
+  ANDROID_API: "24"
+
+jobs:
+  build:
+    name: Build monty for aarch64-linux-android (API ${{ env.ANDROID_API }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout pinned Monty source
+        uses: actions/checkout@v4
+        with:
+          repository: pydantic/monty
+          ref: 39a02a1feb657ce151dd52afa4f00441f44164ac
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify pinned commit and Cargo.lock
+        run: |
+          set -euo pipefail
+          ACTUAL="$(git -C src rev-parse HEAD)"
+          echo "Checked out commit: $ACTUAL"
+          test "$ACTUAL" = "$MONTY_COMMIT"
+          git -C src status --porcelain
+          test -z "$(git -C src status --porcelain)"
+          sha256sum src/Cargo.lock
+
+      - name: Install Rust stable and Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Show Rust toolchain
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustup target list --installed
+
+      - name: Locate Android NDK and configure toolchain
+        id: ndk
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK:-}}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK="$(find /usr/local/lib/android/sdk/ndk -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          CC="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang"
+          CXX="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang++"
+          AR="$TOOLCHAIN/bin/llvm-ar"
+          RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          for tool in "$CC" "$CXX" "$AR" "$RANLIB"; do
+            test -x "$tool" || { echo "Missing NDK tool: $tool" >&2; exit 1; }
+          done
+          NDK_REV="$(sed -n 's/^Pkg\.Revision=//p' "$NDK/source.properties")"
+          echo "NDK: $NDK"
+          echo "NDK revision: $NDK_REV"
+          {
+            echo "ndk=$NDK"
+            echo "revision=$NDK_REV"
+            echo "cc=$CC"
+            echo "cxx=$CXX"
+            echo "ar=$AR"
+            echo "ranlib=$RANLIB"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build monty release binary
+        working-directory: src
+        env:
+          CARGO_BUILD_JOBS: "4"
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.ndk.outputs.cc }}
+          CC_aarch64_linux_android: ${{ steps.ndk.outputs.cc }}
+          CXX_aarch64_linux_android: ${{ steps.ndk.outputs.cxx }}
+          AR_aarch64_linux_android: ${{ steps.ndk.outputs.ar }}
+          RANLIB_aarch64_linux_android: ${{ steps.ndk.outputs.ranlib }}
+          CFLAGS_aarch64_linux_android: "-D__ANDROID_API__=${{ env.ANDROID_API }}"
+          CXXFLAGS_aarch64_linux_android: "-D__ANDROID_API__=${{ env.ANDROID_API }}"
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p monty-runtime --bin monty --target aarch64-linux-android 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Validate ELF, ABI and Android Bionic compatibility
+        run: |
+          set -euo pipefail
+          BIN="$GITHUB_WORKSPACE/src/target/$TARGET/release/monty"
+          test -f "$BIN" || { echo "Binary not found: $BIN" >&2; exit 1; }
+          mkdir -p validation
+
+          file "$BIN" | tee validation/elf-file.txt
+
+          readelf -h "$BIN" | tee validation/elf-header.txt
+          grep -Eq 'Class:[[:space:]]+ELF64' validation/elf-header.txt
+          grep -Eq 'Machine:[[:space:]]+AArch64' validation/elf-header.txt
+          grep -Eq 'Type:[[:space:]]+(DYN|EXEC)' validation/elf-header.txt
+
+          readelf -lW "$BIN" | tee validation/program-headers.txt
+          grep -q '/system/bin/linker64' validation/program-headers.txt
+
+          readelf -dW "$BIN" | tee validation/dynamic.txt
+          awk -F'[][]' '/\(NEEDED\)/ {print $2}' validation/dynamic.txt | sort -u | tee validation/needed-libs.txt
+
+          if grep -Eq '(libc\.so\.|ld-linux|libpthread|libgcc_s|libstdc\+\+|libc\.musl)' validation/needed-libs.txt; then
+            echo "ERROR: glibc/musl or non-Bionic dependency detected" >&2
+            exit 1
+          fi
+          if readelf -VW "$BIN" | grep -Eq 'GLIBC|GLIBCXX|GCC_'; then
+            echo "ERROR: glibc symbol versions detected" >&2
+            exit 1
+          fi
+          if readelf -dW "$BIN" | grep -Eq 'RPATH|RUNPATH'; then
+            echo "ERROR: unexpected RPATH/RUNPATH in Android binary" >&2
+            exit 1
+          fi
+          echo "ELF validation passed: AArch64 Android PIE, Bionic linker, no glibc."
+
+      - name: Prepare artifact metadata and checksum
+        run: |
+          set -euo pipefail
+          BIN="$GITHUB_WORKSPACE/src/target/$TARGET/release/monty"
+          mkdir -p dist
+          cp "$BIN" dist/monty
+          chmod 0755 dist/monty
+          (cd dist && sha256sum monty > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+          COMMIT="$(git -C src rev-parse HEAD)"
+          SUBJECT="$(git -C src log -1 --format=%s)"
+          LOCK_SHA="$(sha256sum src/Cargo.lock | awk '{print $1}')"
+          {
+            echo "Project: pydantic/monty"
+            echo "Version: $(sed -n 's/^version = "\(.*\)"/\1/p' src/Cargo.toml | head -n 1)"
+            echo "Commit: $COMMIT"
+            echo "Commit subject: $SUBJECT"
+            echo "Cargo.lock SHA256: $LOCK_SHA"
+            echo "Target: $TARGET"
+            echo "Android API level: $ANDROID_API"
+            echo "Rust: $(rustc --version)"
+            echo "Cargo: $(cargo --version)"
+            echo "Rustup targets: $(rustup target list --installed | tr '\n' ' ')"
+            echo "Android NDK: ${{ steps.ndk.outputs.revision }}"
+            echo "Android NDK path: ${{ steps.ndk.outputs.ndk }}"
+            echo "Linker: ${{ steps.ndk.outputs.cc }}"
+            echo "Build date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Runner: ${{ runner.os }} ${{ runner.arch }} (${{ runner.name }})"
+            echo "Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > dist/BUILD_INFO.txt
+          cat dist/BUILD_INFO.txt
+
+          {
+            echo "# Monty Android build log (filtered summary)"
+            echo "# Full cargo output is retained in the workflow run log."
+            grep -E '^(   Compiling|    Finished|error(\[|:)|warning:)' build.log | tail -n 300 || true
+          } > dist/build-log.txt
+
+      - name: Copy validation reports into artifact
+        run: |
+          set -euo pipefail
+          mkdir -p dist/validation
+          cp validation/* dist/validation/
+
+      - name: Upload artifact monty-android-arm64
+        uses: actions/upload-artifact@v4
+        with:
+          name: monty-android-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
